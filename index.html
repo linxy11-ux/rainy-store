@@ -646,396 +646,847 @@ window.MUMU_ACTIVITY_DATA = {
 
 </script>
   <script>
-/* 木木淋月 · 雨夜便利店 —— 二次元睡猫
+/* 木木淋月 · 雨夜便利店 —— 二次元睡猫 v3
  *
- * 造型依据（二游猫的通行比例，不只靠感觉）：
- *   - 头身比 2.0–2.2，头宽 ≈ 身宽的 1.3 倍，**没有脖子**（头直接坐在胸上）；
- *   - 脸是横椭圆，脸宽 : 脸高 ≈ 1.2 : 1；
- *   - 单眼宽 ≈ 脸宽的 22–25%，眼距 ≈ 一只眼宽，眼睛低置；
- *   - 口鼻几乎不突出（< 头深 6%），鼻子小到只是一块色；
- *   - 耳底宽 ≈ 脸宽的 0.33，耳根落在 10 点 / 2 点方向；
- *   - 尾巴根粗、卷回身侧，尾尖收一个球。
+ * v2 是球体 + 锥体的拼装：接缝明显、没有毛、耳朵是一张纸。这一版认真做：
  *
- * 毛感不靠堆面数，靠三件事（按性价比排序）：
- *   1. **轮廓毛簇**：7 撮实体三角锥，把光滑球的边打成毛尖。这个尺寸下
- *      （猫在屏幕上约 120–300px）它贡献了一半以上的「有毛」读感；
- *   2. **明暗阶跃 + Fresnel 轮廓光**：边缘一圈偏冷的光，人眼判断「有没有毛」
- *      主要看剪影内侧那一圈；
- *   3. **各向异性高光**：在 shader 里补一条沿「毛流」方向拉长的窄高光，
- *      让毛有顺的方向，而不是塑料球。
+ *   1. **一体成形**：头、腮、胸、躯干、臀、前爪用 SDF 描述，再用 Surface Nets
+ *      提取成一张连续网格。头脸、腮帮、身体之间没有拼缝，读起来是"一只软乎乎
+ *      的生物"，而不是"几个球叠在一起"。
+ *   2. **毛色靠顶点色**：浅色胸兜 / 口鼻 / 爪子、腮红、背脊虎斑、耳内粉，全部
+ *      按位置写进顶点色，不额外加贴图，也不多 draw call。
+ *   3. **毛感三层**：
+ *      - 壳层绒毛（8 层沿法线外扩 + 程序化毛丝 alpha 裁剪），**只在镜头凑近时
+ *        才显示**；远景只保留底模，免得为看不见的细节付填充率；
+ *      - 轮廓毛簇（腮帮、胸口、尾尖的实体小尖）；
+ *      - 着色：冷色 Fresnel 轮廓光 + 各向异性高光。
+ *   4. **描边**：反向外扩壳（BackSide），让猫在夜景里像一张二游立绘一样立住。
+ *   5. 耳朵是厚实的圆角三角锥（有厚度、有内耳），尾巴粗、卷到身前、尾尖蓬松。
  *
- * 刻意**不做**壳层毛发（shell fur）：层间距在屏幕上必须 ≤1px 才不会出现横纹，
- * 150px 高的猫要 4–8 层、满屏要 24–32 层，而小尺寸下收益几乎为零。整只猫
- * 因此只有约 6k 三角面。
+ * 三只猫共用同一份几何（只改顶点色/朝向），SDF 只算一次。
  */
 (function () {
   'use strict';
 
   var TAU = Math.PI * 2;
-  var WSEG = 22;
-  var HSEG = 16;
+  var shared = null;
 
-  // ------------------------------------------------------------ 材质
-  var shadingCache = null;
+  // ------------------------------------------------------------------ 工具
+  function mulberry32(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+  function smoothstep(a, b, x) {
+    var t = clamp01((x - a) / (b - a));
+    return t * t * (3 - 2 * t);
+  }
+  function hexRgb(hex) {
+    return [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255];
+  }
+  function mixRgb(a, b, t) {
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  }
 
-  function buildShading(THREE) {
-    if (shadingCache) return shadingCache;
+  // ------------------------------------------------------------------ SDF
+  function smin(a, b, k) {
+    var h = clamp01(0.5 + 0.5 * (b - a) / k);
+    return b * (1 - h) + a * h - k * h * (1 - h);
+  }
+  function smax(a, b, k) { return -smin(-a, -b, k); }
 
-    // 三阶 ramp。r128 的 toon 采样坐标是 NdotL*0.5+0.5，所以最暗的两档放在
-    // 开头；最后两格都是 1.0，让受光面保持平涂。
-    var stops = [0.30, 0.46, 0.60, 0.72, 0.86, 1.0];
+  function sdEllipsoid(x, y, z, cx, cy, cz, rx, ry, rz) {
+    var dx = (x - cx) / rx, dy = (y - cy) / ry, dz = (z - cz) / rz;
+    var k0 = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (k0 < 1e-6) return -Math.min(rx, ry, rz);
+    var k1 = Math.sqrt(dx * dx / (rx * rx) + dy * dy / (ry * ry) + dz * dz / (rz * rz));
+    return k0 * (k0 - 1) / (k1 + 1e-6);
+  }
+
+  // 一只趴着睡觉的猫：头大、没脖子、身子偏瘦、腮帮鼓、前爪收在胸前。
+  function catField(x, y, z) {
+    var d = sdEllipsoid(x, y, z, 0, 0.158, -0.052, 0.130, 0.118, 0.176);           // 躯干
+    d = smin(d, sdEllipsoid(x, y, z, 0, 0.140, -0.186, 0.113, 0.106, 0.104), 0.080); // 臀
+    d = smin(d, sdEllipsoid(x, y, z, 0, 0.150, 0.034, 0.104, 0.100, 0.094), 0.070);  // 胸
+    d = smin(d, sdEllipsoid(x, y, z, 0, 0.288, 0.115, 0.160, 0.140, 0.138), 0.055);  // 头
+    d = smin(d, sdEllipsoid(x, y, z, 0.086, 0.236, 0.156, 0.061, 0.057, 0.059), 0.034);  // 右腮
+    d = smin(d, sdEllipsoid(x, y, z, -0.086, 0.236, 0.156, 0.061, 0.057, 0.059), 0.034); // 左腮
+    d = smin(d, sdEllipsoid(x, y, z, 0.150, 0.224, 0.140, 0.036, 0.028, 0.046), 0.026);
+    d = smin(d, sdEllipsoid(x, y, z, -0.150, 0.224, 0.140, 0.036, 0.028, 0.046), 0.026);
+    d = smin(d, sdEllipsoid(x, y, z, 0, 0.232, 0.230, 0.047, 0.036, 0.029), 0.022);   // 口鼻
+    d = smin(d, sdEllipsoid(x, y, z, 0.058, 0.088, 0.168, 0.038, 0.052, 0.046), 0.028);  // 前腿
+    d = smin(d, sdEllipsoid(x, y, z, -0.058, 0.088, 0.168, 0.038, 0.052, 0.046), 0.028);
+    d = smin(d, sdEllipsoid(x, y, z, 0.060, 0.040, 0.196, 0.046, 0.034, 0.058), 0.024);  // 前爪
+    d = smin(d, sdEllipsoid(x, y, z, -0.060, 0.040, 0.196, 0.046, 0.034, 0.058), 0.024);
+    d = smax(d, 0.004 - y, 0.024); // 坐平在垫子上
+    return d;
+  }
+
+  // ------------------------------------------------------------ Surface Nets
+  function buildSurface(field, min, max, cell) {
+    var nx = Math.max(4, Math.round((max[0] - min[0]) / cell));
+    var ny = Math.max(4, Math.round((max[1] - min[1]) / cell));
+    var nz = Math.max(4, Math.round((max[2] - min[2]) / cell));
+    var sx = (max[0] - min[0]) / nx, sy = (max[1] - min[1]) / ny, sz = (max[2] - min[2]) / nz;
+
+    var nx1 = nx + 1, ny1 = ny + 1, nz1 = nz + 1;
+    var values = new Float32Array(nx1 * ny1 * nz1);
+    var i, j, k;
+    for (k = 0; k < nz1; k += 1) {
+      var z = min[2] + k * sz;
+      for (j = 0; j < ny1; j += 1) {
+        var y = min[1] + j * sy;
+        var row = (k * ny1 + j) * nx1;
+        for (i = 0; i < nx1; i += 1) values[row + i] = field(min[0] + i * sx, y, z);
+      }
+    }
+    function val(ix, iy, iz) { return values[(iz * ny1 + iy) * nx1 + ix]; }
+
+    var cellVert = new Int32Array(nx * ny * nz);
+    cellVert.fill(-1);
+    var pos = [];
+    var edges = [
+      [0, 1], [2, 3], [4, 5], [6, 7],
+      [0, 2], [1, 3], [4, 6], [5, 7],
+      [0, 4], [1, 5], [2, 6], [3, 7]
+    ];
+    var corners = new Float32Array(8);
+
+    for (k = 0; k < nz; k += 1) {
+      for (j = 0; j < ny; j += 1) {
+        for (i = 0; i < nx; i += 1) {
+          corners[0] = val(i, j, k); corners[1] = val(i + 1, j, k);
+          corners[2] = val(i, j + 1, k); corners[3] = val(i + 1, j + 1, k);
+          corners[4] = val(i, j, k + 1); corners[5] = val(i + 1, j, k + 1);
+          corners[6] = val(i, j + 1, k + 1); corners[7] = val(i + 1, j + 1, k + 1);
+          var mask = 0;
+          for (var c = 0; c < 8; c += 1) if (corners[c] < 0) mask |= (1 << c);
+          if (mask === 0 || mask === 255) continue;
+
+          var ax = 0, ay = 0, az = 0, cnt = 0;
+          for (var e = 0; e < 12; e += 1) {
+            var ca = edges[e][0], cb = edges[e][1];
+            var va = corners[ca], vb = corners[cb];
+            if ((va < 0) === (vb < 0)) continue;
+            var t = va / (va - vb);
+            var x0 = (ca & 1) * sx, y0 = ((ca >> 1) & 1) * sy, z0 = ((ca >> 2) & 1) * sz;
+            var x1 = (cb & 1) * sx, y1 = ((cb >> 1) & 1) * sy, z1 = ((cb >> 2) & 1) * sz;
+            ax += x0 + (x1 - x0) * t;
+            ay += y0 + (y1 - y0) * t;
+            az += z0 + (z1 - z0) * t;
+            cnt += 1;
+          }
+          if (!cnt) continue;
+          cellVert[(k * ny + j) * nx + i] = pos.length / 3;
+          pos.push(min[0] + i * sx + ax / cnt, min[1] + j * sy + ay / cnt, min[2] + k * sz + az / cnt);
+        }
+      }
+    }
+
+    var tris = [];
+    function quad(a, b, c2, d2) {
+      if (a < 0 || b < 0 || c2 < 0 || d2 < 0) return;
+      tris.push(a, b, c2, a, c2, d2);
+    }
+    for (k = 1; k < nz; k += 1) {
+      for (j = 1; j < ny; j += 1) {
+        for (i = 0; i < nx; i += 1) {
+          var va1 = val(i, j, k), vb1 = val(i + 1, j, k);
+          if ((va1 < 0) === (vb1 < 0)) continue;
+          var a1 = cellVert[((k - 1) * ny + (j - 1)) * nx + i];
+          var b1 = cellVert[((k - 1) * ny + j) * nx + i];
+          var c1 = cellVert[(k * ny + j) * nx + i];
+          var d1 = cellVert[(k * ny + (j - 1)) * nx + i];
+          if (va1 < 0) quad(a1, b1, c1, d1); else quad(a1, d1, c1, b1);
+        }
+      }
+    }
+    for (k = 1; k < nz; k += 1) {
+      for (j = 0; j < ny; j += 1) {
+        for (i = 1; i < nx; i += 1) {
+          var va2 = val(i, j, k), vb2 = val(i, j + 1, k);
+          if ((va2 < 0) === (vb2 < 0)) continue;
+          var a2 = cellVert[((k - 1) * ny + j) * nx + (i - 1)];
+          var b2 = cellVert[((k - 1) * ny + j) * nx + i];
+          var c3 = cellVert[(k * ny + j) * nx + i];
+          var d3 = cellVert[(k * ny + j) * nx + (i - 1)];
+          if (va2 < 0) quad(a2, d3, c3, b2); else quad(a2, b2, c3, d3);
+        }
+      }
+    }
+    for (k = 0; k < nz; k += 1) {
+      for (j = 1; j < ny; j += 1) {
+        for (i = 1; i < nx; i += 1) {
+          var va3 = val(i, j, k), vb3 = val(i, j, k + 1);
+          if ((va3 < 0) === (vb3 < 0)) continue;
+          var a3 = cellVert[(k * ny + (j - 1)) * nx + (i - 1)];
+          var b3 = cellVert[(k * ny + (j - 1)) * nx + i];
+          var c4 = cellVert[(k * ny + j) * nx + i];
+          var d4 = cellVert[(k * ny + j) * nx + (i - 1)];
+          if (va3 < 0) quad(a3, b3, c4, d4); else quad(a3, d4, c4, b3);
+        }
+      }
+    }
+
+    var vcount = pos.length / 3;
+    var positions = new Float32Array(pos);
+    var vnormals = new Float32Array(vcount * 3);
+    var h = cell * 0.55;
+    for (i = 0; i < vcount; i += 1) {
+      var px = positions[i * 3], py = positions[i * 3 + 1], pz = positions[i * 3 + 2];
+      var gx = field(px + h, py, pz) - field(px - h, py, pz);
+      var gy = field(px, py + h, pz) - field(px, py - h, pz);
+      var gz = field(px, py, pz + h) - field(px, py, pz - h);
+      var gl = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1;
+      vnormals[i * 3] = gx / gl; vnormals[i * 3 + 1] = gy / gl; vnormals[i * 3 + 2] = gz / gl;
+    }
+
+    var outPos = new Float32Array(tris.length * 3);
+    var outNrm = new Float32Array(tris.length * 3);
+    for (i = 0; i < tris.length; i += 1) {
+      var vi = tris[i];
+      outPos[i * 3] = positions[vi * 3];
+      outPos[i * 3 + 1] = positions[vi * 3 + 1];
+      outPos[i * 3 + 2] = positions[vi * 3 + 2];
+      outNrm[i * 3] = vnormals[vi * 3];
+      outNrm[i * 3 + 1] = vnormals[vi * 3 + 1];
+      outNrm[i * 3 + 2] = vnormals[vi * 3 + 2];
+    }
+    return { position: outPos, normal: outNrm, count: tris.length };
+  }
+
+  // ------------------------------------------------------------------ 配色
+  function ellipNorm(x, y, z, cx, cy, cz, rx, ry, rz) {
+    var dx = (x - cx) / rx, dy = (y - cy) / ry, dz = (z - cz) / rz;
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+
+  function paintCoat(x, y, z, pal) {
+    var c = pal.tint;
+    var wPale = 0;
+    wPale = Math.max(wPale, 1 - smoothstep(0.52, 1.0, ellipNorm(x, y, z, 0, 0.128, 0.180, 0.086, 0.098, 0.066)));
+    wPale = Math.max(wPale, 1 - smoothstep(0.55, 1.0, ellipNorm(x, y, z, 0, 0.220, 0.242, 0.062, 0.048, 0.046)));
+    wPale = Math.max(wPale, 1 - smoothstep(0.60, 1.0, ellipNorm(x, y, z, 0, 0.042, 0.206, 0.112, 0.041, 0.072)));
+    if (wPale > 0) c = mixRgb(c, pal.pale, wPale);
+
+    var bx = Math.abs(x) - 0.106;
+    var bd = ellipNorm(0, 0, 0, bx, y - 0.220, z - 0.196, 0.044, 0.030, 0.050);
+    var wBlush = (1 - smoothstep(0.30, 1.0, bd)) * 0.58;
+    if (wBlush > 0) c = mixRgb(c, pal.blush, wBlush);
+
+    var stripe = 0;
+    if (y > 0.185 && z < 0.12) {
+      var back = Math.sin(z * 46 + Math.sin(x * 17) * 0.7);
+      stripe = Math.max(stripe, smoothstep(0.42, 0.82, back) * smoothstep(0.185, 0.225, y) * (1 - smoothstep(0.10, 0.16, z)));
+    }
+    if (y > 0.315 && z > 0.040) {
+      var brow = Math.sin(x * 88 + 0.6) * Math.cos((z - 0.14) * 36);
+      stripe = Math.max(stripe, smoothstep(0.38, 0.78, brow) * smoothstep(0.315, 0.345, y) * 0.9);
+    }
+    if (stripe > 0) c = mixRgb(c, pal.stripe, stripe * 0.40);
+    return c;
+  }
+
+  // ------------------------------------------------------------------ 几何工具
+  function toPart(THREE, geometry, matrix, colorFn) {
+    var g = geometry.index ? geometry.toNonIndexed() : geometry.clone();
+    if (matrix) g.applyMatrix4(matrix);
+    var p = g.attributes.position.array;
+    var n = g.attributes.normal.array;
+    var count = g.attributes.position.count;
+    var col = new Float32Array(count * 3);
+    for (var i = 0; i < count; i += 1) {
+      var c = colorFn(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]);
+      col[i * 3] = c[0]; col[i * 3 + 1] = c[1]; col[i * 3 + 2] = c[2];
+    }
+    return { position: new Float32Array(p), normal: new Float32Array(n), color: col, count: count };
+  }
+
+  function concatParts(parts) {
+    var total = 0;
+    parts.forEach(function (p) { total += p.count; });
+    var position = new Float32Array(total * 3);
+    var normal = new Float32Array(total * 3);
+    var color = new Float32Array(total * 3);
+    var off = 0;
+    parts.forEach(function (p) {
+      position.set(p.position, off * 3);
+      normal.set(p.normal, off * 3);
+      if (p.color) color.set(p.color, off * 3);
+      off += p.count;
+    });
+    return { position: position, normal: normal, color: color, count: total };
+  }
+
+  function makeGeometry(THREE, part) {
+    var g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(part.position, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(part.normal, 3));
+    if (part.color) g.setAttribute('color', new THREE.BufferAttribute(part.color, 3));
+    g.computeBoundingSphere();
+    return g;
+  }
+
+  // ------------------------------------------------------------------ 贴图
+  function makeFurTexture(THREE) {
+    var size = 512;
+    var canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    var ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, size, size);
+    var rand = mulberry32(0x5EEDC47);
+    ctx.lineCap = 'round';
+    function strand(x, y, len, width, alpha) {
+      ctx.strokeStyle = 'rgba(255,255,255,' + alpha.toFixed(3) + ')';
+      ctx.lineWidth = width;
+      for (var pass = -1; pass <= 1; pass += 1) {
+        for (var passY = -1; passY <= 1; passY += 1) {
+          var xx = x + pass * size;
+          var yy = y + passY * size;
+          ctx.beginPath();
+          ctx.moveTo(xx, yy);
+          ctx.quadraticCurveTo(xx + (rand() - 0.5) * 5, yy + len * 0.55, xx + (rand() - 0.5) * 9, yy + len);
+          ctx.stroke();
+        }
+      }
+    }
+    for (var i = 0; i < 1500; i += 1) {
+      strand(rand() * size, rand() * size, 24 + rand() * 52, 2.4 + rand() * 4.4, 0.30 + rand() * 0.70);
+    }
+    for (var j = 0; j < 640; j += 1) {
+      strand(rand() * size, rand() * size, 44 + rand() * 60, 2.0 + rand() * 2.8, 0.8 + rand() * 0.2);
+    }
+    var tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    return tex;
+  }
+
+  // ------------------------------------------------------------------ 着色
+  function buildRamp(THREE) {
+    var stops = [0.30, 0.55, 0.82, 1.0];
     var data = new Uint8Array(stops.flatMap(function (v) {
       var b = Math.round(v * 255);
       return [b, b, b, 255];
     }));
-    var ramp = new THREE.DataTexture(data, 6, 1, THREE.RGBAFormat);
+    var ramp = new THREE.DataTexture(data, 4, 1, THREE.RGBAFormat);
     ramp.minFilter = THREE.NearestFilter;
     ramp.magFilter = THREE.NearestFilter;
     ramp.generateMipmaps = false;
     ramp.needsUpdate = true;
-
-    shadingCache = { ramp: ramp };
-    return shadingCache;
+    return ramp;
   }
 
-  // 给 toon 材质补两条光：冷色轮廓光 + 各向异性高光。
-  // r128 的 MeshToonMaterial 没有 specular 通道，只能改写 outgoingLight 那一行。
-  var patchCount = 0;
+  // toon 材质补丁：
+  //   - Fresnel 轮廓光
+  //   - 各向异性高光（Kajiya-Kay 双叶）
+  //   - 三平面毛发采样：底模做固有色扰动，壳层做 alpha 裁剪 + 沿法线外扩
   function patchToon(material, options) {
-    var settings = options || {};
-    var rimColor = new THREE.Color(settings.rim || 0xbcd4ff);
-    var specColor = new THREE.Color(settings.spec || 0xfff4e2);
-    var rimStrength = settings.rimStrength === undefined ? 0.12 : settings.rimStrength;
-    var specStrength = settings.specStrength === undefined ? 0.10 : settings.specStrength;
+    var o = options || {};
+    var rimColor = o.rim || 0xbcd4ff;
+    var specColor = o.spec || 0xfff4e2;
+    var rimStrength = o.rimStrength === undefined ? 0.16 : o.rimStrength;
+    var specStrength = o.specStrength === undefined ? 0.14 : o.specStrength;
+    var furTexture = o.furTexture || null;
+    var furScale = o.furScale || 10.0;
+    var furThreshold = o.furThreshold === undefined ? -1 : o.furThreshold;
+    var furAlbedo = o.furAlbedo || 0;
+    var layerOffset = o.layerOffset || 0;
+    var isShell = furThreshold >= 0;
 
     material.extensions = material.extensions || {};
     material.extensions.derivatives = true;
 
     material.onBeforeCompile = function (shader) {
-      shader.uniforms.uRimColor = { value: rimColor };
-      shader.uniforms.uSpecColor = { value: specColor };
+      shader.uniforms.uRimColor = { value: new THREE.Color(rimColor) };
+      shader.uniforms.uSpecColor = { value: new THREE.Color(specColor) };
       shader.uniforms.uRimStrength = { value: rimStrength };
       shader.uniforms.uSpecStrength = { value: specStrength };
-      shader.vertexShader = shader.vertexShader;
-      shader.fragmentShader = shader.fragmentShader
+      shader.uniforms.uFurTex = { value: furTexture };
+      shader.uniforms.uFurScale = { value: furScale };
+      shader.uniforms.uFurThreshold = { value: furThreshold };
+      shader.uniforms.uFurAlbedo = { value: furAlbedo };
+
+      var vDecl = 'varying vec3 vObjPos;\nvarying vec3 vObjNrm;\n';
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\n' + vDecl + 'uniform float uLayerOffset;')
         .replace(
-          '#include <common>',
-          '#include <common>\nuniform vec3 uRimColor;\nuniform vec3 uSpecColor;\nuniform float uRimStrength;\nuniform float uSpecStrength;'
-        )
-        .replace(
-          'vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;',
-          [
-            'vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;',
-            'vec3 furN = normalize( geometry.normal );',
-            'vec3 furV = normalize( geometry.viewDir );',
-            // 轮廓光：只画在剪影内侧一圈，偏冷，是「绒毛感」的主要来源。
-            'float furFres = pow( clamp( 1.0 - dot( furN, furV ), 0.0, 1.0 ), 2.6 );',
-            'outgoingLight += uRimColor * furFres * uRimStrength;',
-            '#if NUM_DIR_LIGHTS > 0',
-            '  vec3 furL = normalize( directionalLights[ 0 ].direction );',
-            '  vec3 furH = normalize( furL + furV );',
-            // 毛流方向：用「竖直方向投影到切平面」近似，等于毛从上往下顺。
-            '  vec3 furT = normalize( vec3( 0.0, 1.0, 0.0 ) - furN * dot( vec3( 0.0, 1.0, 0.0 ), furN ) + vec3( 0.0001 ) );',
-            '  float furTH = clamp( dot( furT, furH ), -1.0, 1.0 );',
-            '  float furSin = sqrt( max( 1.0 - furTH * furTH, 0.0 ) );',
-            '  float furSpec = pow( furSin, 90.0 ) * 0.75 + pow( furSin, 14.0 ) * 0.25;',
-            // 硬边化 + fwidth 抗锯齿：不做这一步，缩小时高光带会闪。
-            '  float furW = fwidth( furSpec ) * 1.5;',
-            '  furSpec = smoothstep( 0.30 - furW, 0.30 + furW, furSpec );',
-            '  outgoingLight += uSpecColor * furSpec * uSpecStrength;',
-            '#endif'
-          ].join('\n')
+          '#include <begin_vertex>',
+          '#include <begin_vertex>\n' +
+          (isShell ? 'transformed += objectNormal * uLayerOffset;\n' : '') +
+          'vObjPos = transformed;\nvObjNrm = objectNormal;'
         );
-      patchCount += 1;
+
+      var fDecl = 'uniform vec3 uRimColor;\nuniform vec3 uSpecColor;\nuniform float uRimStrength;\nuniform float uSpecStrength;\n' +
+        'uniform sampler2D uFurTex;\nuniform float uFurScale;\nuniform float uFurThreshold;\nuniform float uFurAlbedo;\n' +
+        'varying vec3 vObjPos;\nvarying vec3 vObjNrm;\n' +
+        'float mumuFurAlpha( vec3 p, vec3 n ) {\n' +
+        '  vec3 an = abs( n );\n' +
+        '  an /= ( an.x + an.y + an.z + 1e-4 );\n' +
+        '  float a = 0.0;\n' +
+        '  a += texture2D( uFurTex, p.yz * uFurScale ).r * an.x;\n' +
+        '  a += texture2D( uFurTex, p.xz * uFurScale ).r * an.y;\n' +
+        '  a += texture2D( uFurTex, p.xy * uFurScale ).r * an.z;\n' +
+        '  return a;\n' +
+        '}\n';
+
+      var frag = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\n' + fDecl)
+        .replace('void main() {', 'void main() {');
+
+      if (isShell) {
+        frag = frag.replace(
+          '#include <clipping_planes_fragment>',
+          '#include <clipping_planes_fragment>\n  if ( mumuFurAlpha( vObjPos, vObjNrm ) < uFurThreshold ) discard;'
+        );
+      } else if (furAlbedo > 0) {
+        frag = frag.replace(
+          '#include <color_fragment>',
+          '#include <color_fragment>\n  diffuseColor.rgb *= mix( 1.0 - uFurAlbedo, 1.0 + uFurAlbedo, mumuFurAlpha( vObjPos, vObjNrm ) );'
+        );
+      }
+
+      frag = frag.replace(
+        'vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;',
+        [
+          'vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;',
+          'vec3 furN = normalize( geometry.normal );',
+          'vec3 furV = normalize( geometry.viewDir );',
+          'float furFres = pow( clamp( 1.0 - dot( furN, furV ), 0.0, 1.0 ), 2.4 );',
+          'outgoingLight += uRimColor * furFres * uRimStrength;',
+          '#if NUM_DIR_LIGHTS > 0',
+          '  vec3 furL = normalize( directionalLights[ 0 ].direction );',
+          '  vec3 furH = normalize( furL + furV );',
+          '  vec3 furT = normalize( vec3( 0.0, 1.0, 0.0 ) - furN * dot( vec3( 0.0, 1.0, 0.0 ), furN ) + vec3( 0.0001 ) );',
+          '  float furTH = clamp( dot( furT, furH ), -1.0, 1.0 );',
+          '  float furSin = sqrt( max( 1.0 - furTH * furTH, 0.0 ) );',
+          '  float furSpec = pow( furSin, 80.0 ) * 0.7 + pow( furSin, 12.0 ) * 0.3;',
+          '  float furW = fwidth( furSpec ) * 1.5;',
+          '  furSpec = smoothstep( 0.28 - furW, 0.28 + furW, furSpec );',
+          '  outgoingLight += uSpecColor * furSpec * uSpecStrength;',
+          '#endif'
+        ].join('\n')
+      );
+
+      shader.fragmentShader = frag;
     };
+    material.customProgramCacheKey = function () { return 'mumu-cat-' + (isShell ? 'shell' : 'coat'); };
     return material;
   }
 
-  function cachedMaterials(THREE, deps) {
-    var shading = buildShading(THREE);
-    var cache = new Map();
-    return function make(hex, extra) {
-      var key = hex + ':' + (extra ? extra.__key || '' : '');
-      if (cache.has(key)) return cache.get(key);
-      var material = deps.toon(hex, Object.assign({ gradientMap: shading.ramp }, extra || {}));
-      patchToon(material, extra && extra.__shading);
-      cache.set(key, material);
-      return material;
-    };
-  }
+  // ------------------------------------------------------------------ 形状
+  // 只构建一次：返回若干 part 的 position/normal（不含颜色）
+  function buildShape(THREE, bodyCell) {
+    var parts = [];
 
-  // ------------------------------------------------------------ 几何工具
-  function sphereGeometry(THREE) {
-    return new THREE.SphereGeometry(1, WSEG, HSEG);
-  }
+    // 1) 一体成形的主体
+    var body = buildSurface(catField, [-0.24, 0.0, -0.32], [0.24, 0.50, 0.30], bodyCell || 0.0125);
+    parts.push({ kind: 'body', position: body.position, normal: body.normal, count: body.count });
 
-  function mergeParts(THREE, parts) {
-    var prepared = [];
-    var total = 0;
-    for (var i = 0; i < parts.length; i += 1) {
-      var geometry = parts[i].geometry.index ? parts[i].geometry.toNonIndexed() : parts[i].geometry.clone();
-      geometry.applyMatrix4(parts[i].matrix);
-      total += geometry.attributes.position.count;
-      prepared.push(geometry);
+    // 2) 耳朵：厚实的圆角三角锥（外耳 + 内耳用同一套放样，内耳更小、更靠前）
+    function earPart(side, inner) {
+      var ringCount = 10, radial = 14;
+      var height = inner ? 0.088 : 0.125;
+      var wx = inner ? 0.60 : 1;
+      var wz = inner ? 0.50 : 1;
+      var zShift = inner ? 0.019 : 0;
+      var yShift = inner ? 0.010 : 0;
+      var base = new THREE.Matrix4().compose(
+        new THREE.Vector3(side * 0.086, 0.350, 0.090),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.08, 0, side * -0.32)),
+        new THREE.Vector3(1, 1, 1)
+      );
+      var pos = [], idx = [];
+      var ringStart = [];
+      for (var r = 0; r <= ringCount; r += 1) {
+        var t = r / ringCount;
+        var prof = Math.pow(Math.max(0, Math.cos(t * Math.PI * 0.5)), 0.62);
+        var rx = (0.058 * prof + 0.0035) * wx;
+        var rz = (0.030 * prof + 0.0035) * wz;
+        var cx = side * 0.010 * t;
+        var cz = -0.016 * t + zShift;
+        ringStart.push(pos.length / 3);
+        for (var a = 0; a < radial; a += 1) {
+          var ang = a / radial * TAU;
+          var v = new THREE.Vector3(cx + Math.cos(ang) * rx, yShift + t * height, cz + Math.sin(ang) * rz).applyMatrix4(base);
+          pos.push(v.x, v.y, v.z);
+        }
+      }
+      var tip = new THREE.Vector3(0, yShift + height + 0.010, zShift).applyMatrix4(base);
+      var tipIdx = pos.length / 3;
+      pos.push(tip.x, tip.y, tip.z);
+      for (var r2 = 0; r2 < ringCount; r2 += 1) {
+        for (var a2 = 0; a2 < radial; a2 += 1) {
+          var i0 = ringStart[r2] + a2;
+          var i1 = ringStart[r2] + (a2 + 1) % radial;
+          var j0 = ringStart[r2 + 1] + a2;
+          var j1 = ringStart[r2 + 1] + (a2 + 1) % radial;
+          idx.push(i0, j1, i1, i0, j0, j1);
+        }
+      }
+      for (var a3 = 0; a3 < radial; a3 += 1) {
+        idx.push(ringStart[ringCount] + a3, tipIdx, ringStart[ringCount] + (a3 + 1) % radial);
+      }
+      for (var a4 = 1; a4 < radial - 1; a4 += 1) {
+        idx.push(ringStart[0], ringStart[0] + a4 + 1, ringStart[0] + a4);
+      }
+      var g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(pos), 3));
+      g.setIndex(idx);
+      g.computeVertexNormals();
+      var ng = g.toNonIndexed();
+      return {
+        kind: inner ? "innerEar" : "ear",
+        position: new Float32Array(ng.attributes.position.array),
+        normal: new Float32Array(ng.attributes.normal.array),
+        count: ng.attributes.position.count
+      };
     }
-    var position = new Float32Array(total * 3);
-    var normal = new Float32Array(total * 3);
-    var uv = new Float32Array(total * 2);
-    var o3 = 0;
-    var o2 = 0;
-    prepared.forEach(function (geometry) {
-      var count = geometry.attributes.position.count;
-      position.set(geometry.attributes.position.array, o3);
-      normal.set(geometry.attributes.normal.array, o3);
-      if (geometry.attributes.uv) uv.set(geometry.attributes.uv.array, o2);
-      o3 += count * 3;
-      o2 += count * 2;
-      geometry.dispose();
+    parts.push(earPart(1, false), earPart(-1, false), earPart(1, true), earPart(-1, true));
+
+    // 3) 尾巴：粗尾卷到身前
+    var tailCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.085, 0.075, -0.215),
+      new THREE.Vector3(0.155, 0.050, -0.205),
+      new THREE.Vector3(0.195, 0.042, -0.115),
+      new THREE.Vector3(0.185, 0.038, -0.010),
+      new THREE.Vector3(0.140, 0.036, 0.078)
+    ]);
+    var tailGeo = new THREE.TubeGeometry(tailCurve, 26, 0.031, 10, false);
+    var tailNI = tailGeo.toNonIndexed();
+    parts.push({ kind: "tail", position: new Float32Array(tailNI.attributes.position.array), normal: new Float32Array(tailNI.attributes.normal.array), count: tailNI.attributes.position.count });
+
+    return parts;
+  }
+
+  // 把 shape 上色成完整几何
+  function buildColoredGeometry(THREE, shape, pal) {
+    var parts = shape.map(function (p) {
+      var count = p.count;
+      var col = new Float32Array(count * 3);
+      var pos = p.position;
+      for (var i = 0; i < count; i += 1) {
+        var x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
+        var c;
+        if (p.kind === 'body') {
+          c = paintCoat(x, y, z, pal);
+        } else if (p.kind === 'ear') {
+          var t = clamp01((y - 0.345) / 0.135);
+          c = mixRgb(pal.tint, pal.stripe, smoothstep(0.62, 1.0, t) * 0.55);
+        } else if (p.kind === 'innerEar') {
+          c = pal.innerEar;
+        } else if (p.kind === 'tail') {
+          c = mixRgb(pal.tint, pal.pale, smoothstep(0.02, 0.09, z) * 0.85);
+        } else {
+          c = pal.tuft;
+        }
+        col[i * 3] = c[0]; col[i * 3 + 1] = c[1]; col[i * 3 + 2] = c[2];
+      }
+      return { position: p.position, normal: p.normal, color: col, count: count };
     });
-    var merged = new THREE.BufferGeometry();
-    merged.setAttribute('position', new THREE.BufferAttribute(position, 3));
-    merged.setAttribute('normal', new THREE.BufferAttribute(normal, 3));
-    merged.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    merged.computeBoundingSphere();
-    return merged;
+    return makeGeometry(THREE, concatParts(parts));
   }
 
-  function matrixFor(THREE, spec, origin) {
-    var position = new THREE.Vector3(spec.x || 0, spec.y || 0, spec.z || 0);
-    if (origin) position.add(origin);
-    var scale = Array.isArray(spec.scale) ? spec.scale : [spec.scale || 1, spec.scale || 1, spec.scale || 1];
-    var quaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(spec.rx || 0, spec.ry || 0, spec.rz || 0));
-    return new THREE.Matrix4().compose(position, quaternion, new THREE.Vector3(scale[0], scale[1], scale[2]));
+  // 壳体绒毛几何（粗一点，只留需要长毛的部位；脸和脚底不长）
+  function buildShellGeometry(THREE, pal) {
+    var body = buildSurface(catField, [-0.24, 0.0, -0.32], [0.24, 0.50, 0.30], 0.0215);
+    var pos = body.position, nrm = body.normal;
+    var keptPos = [], keptNrm = [], keptCol = [];
+    for (var i = 0; i < body.count; i += 3) {
+      var cx = (pos[i * 3] + pos[i * 3 + 3] + pos[i * 3 + 6]) / 3;
+      var cy = (pos[i * 3 + 1] + pos[i * 3 + 4] + pos[i * 3 + 7]) / 3;
+      var cz = (pos[i * 3 + 2] + pos[i * 3 + 5] + pos[i * 3 + 8]) / 3;
+      // 脸部、脚底不长毛
+      if (cz > 0.185 && Math.abs(cx) < 0.105 && cy > 0.165 && cy < 0.345) continue;
+      if (cy < 0.048) continue;
+      for (var k = 0; k < 3; k += 1) {
+        var vi = i + k;
+        keptPos.push(pos[vi * 3], pos[vi * 3 + 1], pos[vi * 3 + 2]);
+        keptNrm.push(nrm[vi * 3], nrm[vi * 3 + 1], nrm[vi * 3 + 2]);
+        var c = paintCoat(pos[vi * 3], pos[vi * 3 + 1], pos[vi * 3 + 2], pal);
+        keptCol.push(c[0], c[1], c[2]);
+      }
+    }
+    var g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(keptPos), 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(keptNrm), 3));
+    g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(keptCol), 3));
+    g.computeBoundingSphere();
+    return g;
   }
 
-  function addSphere(THREE, parent, geometry, material, spec) {
-    var mesh = new THREE.Mesh(geometry, material);
-    mesh.position.set(spec.x || 0, spec.y || 0, spec.z || 0);
-    var s = spec.scale || 1;
-    if (Array.isArray(s)) mesh.scale.set(s[0], s[1], s[2]);
-    else mesh.scale.setScalar(s);
-    if (spec.rx) mesh.rotation.x = spec.rx;
-    if (spec.ry) mesh.rotation.y = spec.ry;
-    if (spec.rz) mesh.rotation.z = spec.rz;
-    parent.add(mesh);
-    return mesh;
+  // 描边壳：沿法线外扩的背面壳。用低分辨率的形体来生成，描边只看剪影，
+  // 不需要 1 万面的精度 —— 这能把三只猫的描边从 3 万面降到 1 万面。
+  function buildOutlineGeometry(THREE, shape, thickness) {
+    var total = 0;
+    shape.forEach(function (p) { total += p.count; });
+    var out = new Float32Array(total * 3);
+    var nrm = new Float32Array(total * 3);
+    var off = 0;
+    shape.forEach(function (p) {
+      var pos0 = p.position, nrm0 = p.normal;
+      for (var i = 0; i < p.count; i += 1) {
+        out[(off + i) * 3] = pos0[i * 3] + nrm0[i * 3] * thickness;
+        out[(off + i) * 3 + 1] = pos0[i * 3 + 1] + nrm0[i * 3 + 1] * thickness;
+        out[(off + i) * 3 + 2] = pos0[i * 3 + 2] + nrm0[i * 3 + 2] * thickness;
+        nrm[(off + i) * 3] = nrm0[i * 3];
+        nrm[(off + i) * 3 + 1] = nrm0[i * 3 + 1];
+        nrm[(off + i) * 3 + 2] = nrm0[i * 3 + 2];
+      }
+      off += p.count;
+    });
+    var g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(out, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+    g.computeBoundingSphere();
+    return g;
   }
-
-  // ------------------------------------------------------------ 五官
-  function arcGeometry(THREE, radius, tube, sweep) {
-    return new THREE.TorusGeometry(radius, tube, 6, 16, Math.PI * (sweep || 0.86));
-  }
-
-  function addClosedEye(THREE, parent, material, x, y, z, side) {
+  // ------------------------------------------------------------------ 脸
+  function buildFace(THREE, mats) {
     var group = new THREE.Group();
-    group.position.set(x, y, z);
-    var arc = new THREE.Mesh(arcGeometry(THREE, 0.036, 0.0082), material);
-    arc.rotation.z = Math.PI * 1.07;
-    arc.scale.set(1, 0.78, 0.42);
-    group.add(arc);
-    group.rotation.y = side * -0.28;
-    group.rotation.z = side * 0.10;
-    parent.add(group);
-    return group;
-  }
-
-  function buildFace(THREE, head, make) {
-    var ink = make(0x3a2b26, { __key: 'ink' });
-    ink.toneMapped = false;
-    var pink = make(0xd98f95, { __key: 'pink' });
-    var blush = make(0xefa2a2, { __key: 'blush' });
-    blush.transparent = true;
-    blush.opacity = 0.3;
-    blush.depthWrite = false;
-    blush.toneMapped = false;
-
+    group.name = 'CatFace';
     var eyeGroups = [];
-    [-1, 1].forEach(function (side) {
-      eyeGroups.push(addClosedEye(THREE, head, ink, side * 0.070, 0.004, 0.148, side));
-    });
 
-    var blushGeometry = new THREE.CircleGeometry(0.032, 16);
-    [-1, 1].forEach(function (side) {
-      var patch = new THREE.Mesh(blushGeometry, blush);
-      patch.position.set(side * 0.112, -0.046, 0.126);
-      patch.rotation.y = side * -0.58;
-      patch.scale.set(1, 0.7, 1);
-      head.add(patch);
-    });
+    function makeEye(side) {
+      var g = new THREE.Group();
+      var arc = new THREE.Mesh(new THREE.TorusGeometry(0.036, 0.0088, 6, 18, Math.PI * 0.92), mats.ink);
+      arc.rotation.z = Math.PI * 1.04;
+      arc.scale.set(1, 0.86, 0.5);
+      g.add(arc);
+      var lash = new THREE.Mesh(new THREE.CylinderGeometry(0.0028, 0.0012, 0.030, 5, 1, true), mats.ink);
+      lash.position.set(side * 0.039, 0.007, 0.002);
+      lash.rotation.z = side * 1.0;
+      g.add(lash);
+      g.position.set(side * 0.074, 0.286, 0.238);
+      g.rotation.y = side * -0.26;
+      g.rotation.z = side * 0.08;
+      return g;
+    }
+    var eyeL = makeEye(-1), eyeR = makeEye(1);
+    group.add(eyeL, eyeR);
+    eyeGroups.push(eyeL, eyeR);
 
-    // 鼻：小到只是一块色，符合「二游猫可以没有鼻子」的极简口径。
-    var nose = new THREE.Mesh(new THREE.ConeGeometry(0.016, 0.016, 3, 1), pink);
-    nose.position.set(0, -0.046, 0.156);
+    var nose = new THREE.Mesh(new THREE.ConeGeometry(0.0165, 0.0155, 3, 1), mats.pink);
+    nose.position.set(0, 0.226, 0.252);
     nose.rotation.set(Math.PI, 0, Math.PI);
-    nose.scale.set(1.15, 1, 0.5);
-    head.add(nose);
+    nose.scale.set(1.2, 1, 0.55);
+    group.add(nose);
 
-    var mouthLeft = new THREE.Mesh(arcGeometry(THREE, 0.012, 0.0028), ink);
-    mouthLeft.position.set(-0.012, -0.066, 0.153);
-    mouthLeft.rotation.z = Math.PI * 0.60;
-    mouthLeft.scale.set(1, 0.55, 0.4);
-    head.add(mouthLeft);
-    var mouthRight = mouthLeft.clone();
-    mouthRight.position.x = 0.012;
-    mouthRight.rotation.z = Math.PI * 0.40;
-    head.add(mouthRight);
+    var mouth = new THREE.Mesh(new THREE.TorusGeometry(0.0125, 0.0026, 5, 12, Math.PI * 0.9), mats.ink);
+    mouth.position.set(-0.0125, 0.201, 0.251);
+    mouth.rotation.z = Math.PI * 0.62;
+    mouth.scale.set(1, 0.6, 0.45);
+    group.add(mouth);
+    var mouth2 = mouth.clone();
+    mouth2.position.x = 0.0125;
+    mouth2.rotation.z = Math.PI * 0.38;
+    group.add(mouth2);
+    var philtrum = new THREE.Mesh(new THREE.CylinderGeometry(0.0022, 0.0014, 0.012, 5, 1, true), mats.ink);
+    philtrum.position.set(0, 0.213, 0.253);
+    group.add(philtrum);
 
-    return eyeGroups;
+    // 胡须
+    var wgeos = [];
+    function whisker(side, yOff, len, lift) {
+      var pts = [];
+      for (var i = 0; i <= 5; i += 1) {
+        var t = i / 5;
+        pts.push(new THREE.Vector3(
+          side * (0.030 + t * len),
+          yOff + t * lift + Math.sin(t * Math.PI) * 0.011,
+          0.246 + (1 - t) * 0.010
+        ));
+      }
+      var curve = new THREE.CatmullRomCurve3(pts);
+      return new THREE.TubeGeometry(curve, 8, 0.0016, 4, false);
+    }
+    [[1, 0.214, 0.150, 0.040], [1, 0.201, 0.168, 0.006], [1, 0.188, 0.146, -0.032],
+     [-1, 0.214, 0.150, 0.040], [-1, 0.201, 0.168, 0.006], [-1, 0.188, 0.146, -0.032]].forEach(function (a) {
+      var g = whisker(a[0], a[1], a[2], a[3]);
+      wgeos.push(g.attributes.position.array);
+    });
+    var totalW = 0;
+    wgeos.forEach(function (arr) { totalW += arr.length; });
+    var wpos = new Float32Array(totalW), wnrm = new Float32Array(totalW);
+    var off = 0;
+    // 重新生成带法线的合并几何
+    var tmpGeos = [];
+    [[1, 0.214, 0.150, 0.040], [1, 0.201, 0.168, 0.006], [1, 0.188, 0.146, -0.032],
+     [-1, 0.214, 0.150, 0.040], [-1, 0.201, 0.168, 0.006], [-1, 0.188, 0.146, -0.032]].forEach(function (a) {
+      tmpGeos.push(whisker(a[0], a[1], a[2], a[3]));
+    });
+    off = 0;
+    tmpGeos.forEach(function (g) {
+      wpos.set(g.attributes.position.array, off);
+      wnrm.set(g.attributes.normal.array, off);
+      off += g.attributes.position.array.length;
+    });
+    var wg = new THREE.BufferGeometry();
+    wg.setAttribute('position', new THREE.BufferAttribute(wpos, 3));
+    wg.setAttribute('normal', new THREE.BufferAttribute(wnrm, 3));
+    var whiskers = new THREE.Mesh(wg, mats.whisker);
+    whiskers.renderOrder = 3;
+    group.add(whiskers);
+
+    return { group: group, eyeGroups: eyeGroups };
   }
 
-  function addEar(THREE, head, make, side, tint) {
-    var ear = new THREE.Group();
-    ear.position.set(side * 0.104, 0.098, 0.012);
-    ear.rotation.z = side * 0.30;
-    ear.rotation.x = -0.05;
-    head.add(ear);
+  // ------------------------------------------------------------------ 材质
+  function getMaterials(THREE, deps, pal, key) {
+    shared = shared || { ramp: buildRamp(THREE), furTexture: makeFurTexture(THREE), matCache: {}, shape: null, shellGeom: {} };
+    if (shared.matCache[key]) return shared.matCache[key];
 
-    // 耳底宽 ≈ 脸宽 0.33 —— 上一版做到 0.48，远看像两把剪刀。
-    var outer = new THREE.Mesh(new THREE.ConeGeometry(0.058, 0.100, 12, 3), make(tint, { __key: 'coat' }));
-    outer.scale.z = 0.62;
-    outer.position.y = 0.042;
-    ear.add(outer);
+    var ramp = shared.ramp;
+    function make(hex, extra) {
+      var o = Object.assign({ gradientMap: ramp }, extra || {});
+      return deps.toon(hex, o);
+    }
+    var coat = make(0xffffff);
+    coat.vertexColors = true;
+    patchToon(coat, {
+      furTexture: shared.furTexture,
+      furScale: 4.6,
+      furAlbedo: 0.075,
+      rimStrength: 0.16,
+      specStrength: 0.14
+    });
 
-    var cup = new THREE.Mesh(
-      new THREE.ConeGeometry(0.038, 0.068, 10, 2),
-      make(0xcf8a92, { __key: 'innerEar' })
-    );
-    cup.scale.z = 0.30;
-    cup.position.set(0, 0.030, 0.020);
-    ear.add(cup);
-    return ear;
+    var ink = make(0x3a2b26);
+    ink.toneMapped = false;
+    var pink = make(0xd98f95);
+    pink.toneMapped = false;
+    var whisker = make(0x4a3a30);
+    whisker.toneMapped = false;
+    whisker.transparent = true;
+    whisker.opacity = 0.82;
+    whisker.depthWrite = false;
+
+    var collar = make(pal.collarHex);
+    var bell = make(0xd9a94e);
+    var outline = new THREE.MeshBasicMaterial({ color: 0x2b211c, side: THREE.BackSide });
+
+    var mats = { coat: coat, ink: ink, pink: pink, whisker: whisker, collar: collar, bell: bell, outline: outline };
+    shared.matCache[key] = mats;
+    return mats;
   }
 
-  function addTail(THREE, body, make, side, tint) {
-    var points = [
-      new THREE.Vector3(side * -0.030, 0.086, -0.206),
-      new THREE.Vector3(side * 0.076, 0.052, -0.244),
-      new THREE.Vector3(side * 0.148, 0.040, -0.168),
-      new THREE.Vector3(side * 0.166, 0.036, -0.052),
-      new THREE.Vector3(side * 0.134, 0.036, 0.056)
-    ];
-    var curve = new THREE.CatmullRomCurve3(points);
-    body.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 22, 0.028, 8, false), make(tint, { __key: 'coat' })));
-    var tip = new THREE.Mesh(new THREE.SphereGeometry(0.030, 12, 10), make(tint, { __key: 'coat' }));
-    tip.position.copy(points[points.length - 1]);
-    body.add(tip);
-  }
-
-  // ------------------------------------------------------------ 主体
+  // ------------------------------------------------------------------ 主入口
   function create(THREE, deps, options) {
     var opts = options || {};
     var tint = opts.tint === undefined ? 0x9c6a42 : opts.tint;
     var pale = opts.paleTint === undefined ? 0xdcc9ab : opts.paleTint;
-    var make = cachedMaterials(THREE, deps);
-    var sphere = sphereGeometry(THREE);
-    var coat = make(tint, { __key: 'coat' });
-    var paleMaterial = make(pale, { __key: 'pale' });
+    var collarTint = opts.collarTint === undefined ? 0x7c3c45 : opts.collarTint;
+    var layerCount = opts.furLayers === undefined ? 8 : opts.furLayers;
+
+    shared = shared || { ramp: buildRamp(THREE), furTexture: makeFurTexture(THREE), matCache: {}, shape: null, shellGeom: {} };
+    if (!shared.shape) shared.shape = buildShape(THREE);
+
+    var tintRgb = hexRgb(tint);
+    var paleRgb = hexRgb(pale);
+    var pal = {
+      tint: tintRgb,
+      pale: paleRgb,
+      blush: hexRgb(0xef9f9f),
+      stripe: mixRgb(tintRgb, hexRgb(0x000000), 0.42),
+      tuft: mixRgb(tintRgb, paleRgb, 0.35),
+      innerEar: hexRgb(0xd98f95),
+      collarHex: collarTint
+    };
+    var key = tint + '|' + pale + '|' + collarTint;
+
+    var mats = getMaterials(THREE, deps, pal, key);
 
     var root = new THREE.Group();
     root.name = 'AnimeSleepingCat';
 
-    // 身体：躯干宽度只有头宽的 0.72，加上胸/臀起伏和一条腰线。
-    var body = new THREE.Group();
-    root.add(body);
-    [
-      { y: 0.126, z: -0.028, scale: [0.122, 0.110, 0.188] },
-      { y: 0.114, z: 0.080, scale: [0.100, 0.098, 0.082] },
-      { y: 0.110, z: -0.172, scale: [0.114, 0.104, 0.096] }
-    ].forEach(function (spec) {
-      addSphere(THREE, body, sphere, coat, spec);
-    });
-
-    // 前腿 + 爪：让「趴着」有支点。
-    [-1, 1].forEach(function (side) {
-      addSphere(THREE, body, sphere, coat, {
-        x: side * 0.058, y: 0.080, z: 0.146, scale: [0.038, 0.056, 0.042]
-      });
-      addSphere(THREE, body, sphere, paleMaterial, {
-        x: side * 0.062, y: 0.028, z: 0.190, scale: [0.043, 0.027, 0.052]
-      });
-    });
-
-    if (opts.bib !== false) {
-      addSphere(THREE, body, sphere, paleMaterial, {
-        y: 0.116, z: 0.124, scale: [0.074, 0.080, 0.050]
-      });
+    // ---- 底模 ----
+    var coatGeom = shared.coatGeom && shared.coatGeom[key];
+    if (!coatGeom) {
+      coatGeom = buildColoredGeometry(THREE, shared.shape, pal);
+      shared.coatGeom = shared.coatGeom || {};
+      shared.coatGeom[key] = coatGeom;
     }
+    var bodyMesh = new THREE.Mesh(coatGeom, mats.coat);
+    bodyMesh.name = 'CatBody';
+    root.add(bodyMesh);
 
-    addTail(THREE, body, make, opts.tailSide || 1, tint);
-
-    // 头：横椭圆，直接坐在胸上（没有脖子）。
-    var head = new THREE.Group();
-    head.position.set(0, 0.250, 0.174);
-    head.rotation.x = -0.22;
-    root.add(head);
-
-    addSphere(THREE, head, sphere, coat, { scale: [0.172, 0.144, 0.150] });
-    [-1, 1].forEach(function (side) {
-      addSphere(THREE, head, sphere, coat, {
-        x: side * 0.098, y: -0.044, z: 0.048, scale: [0.062, 0.054, 0.056]
-      });
-    });
-    addSphere(THREE, head, sphere, paleMaterial, {
-      y: -0.054, z: 0.104, scale: [0.058, 0.042, 0.038]
-    });
-
-    addEar(THREE, head, make, -1, tint);
-    addEar(THREE, head, make, 1, tint);
-    var eyeGroups = buildFace(THREE, head, make);
-
-    if (opts.collar !== false) {
-      var collar = new THREE.Mesh(
-        new THREE.TorusGeometry(0.094, 0.0092, 8, 24),
-        make(opts.collarTint || 0x8f4a52, { __key: 'collar' })
-      );
-      collar.position.set(0, -0.006, 0.018);
-      collar.rotation.x = -0.72;
-      collar.scale.y = 0.86;
-      head.add(collar);
-      var bell = new THREE.Mesh(new THREE.SphereGeometry(0.018, 12, 10), make(0xd9a94e, { __key: 'bell' }));
-      bell.position.set(0, -0.074, 0.120);
-      head.add(bell);
-    }
-
-    // 轮廓毛簇 ------------------------------------------------------------
-    // 这是「有毛」最划算的一笔：7 撮实体三角锥，簇宽都 ≥ 头宽的 8%，
-    // 小尺寸下不会抖成噪点，又足够把球的边打碎。
-    if (opts.tufts !== false) {
-      var cone = new THREE.ConeGeometry(1, 1, 6, 1);
-      var parts = [];
-      function spike(x, y, z, radius, length, rx, ry, rz) {
-        parts.push({
-          geometry: cone,
-          matrix: new THREE.Matrix4().compose(
-            new THREE.Vector3(x, y, z),
-            new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)),
-            new THREE.Vector3(radius, length, radius)
-          )
-        });
+    // ---- 描边 ----
+    if (opts.outline !== false) {
+      if (!shared.outlineShape) shared.outlineShape = buildShape(THREE, 0.0195);
+      var outlineGeom = shared.outlineGeom;
+      if (!outlineGeom) {
+        outlineGeom = buildOutlineGeometry(THREE, shared.outlineShape, 0.0064);
+        shared.outlineGeom = outlineGeom;
       }
-      // 颊毛（每侧两撮，向后扫）——最影响正脸剪影
-      spike(0.150, 0.252, 0.230, 0.018, 0.048, 0.10, 0.25, 1.30);
-      spike(-0.150, 0.252, 0.230, 0.018, 0.048, 0.10, -0.25, -1.30);
-      spike(0.152, 0.222, 0.200, 0.015, 0.040, 0.40, 0.30, 1.45);
-      spike(-0.152, 0.222, 0.200, 0.015, 0.040, 0.40, -0.30, -1.45);
-      // 胸毛
-      spike(0.048, 0.148, 0.186, 0.016, 0.038, 1.20, 0, 0.25);
-      spike(-0.048, 0.148, 0.186, 0.016, 0.038, 1.20, 0, -0.25);
-
-      var tuftMesh = new THREE.Mesh(mergeParts(THREE, parts), make(tint, { __key: 'tuft' }));
-      tuftMesh.name = 'CatFurTufts';
-      tuftMesh.position.set(0, 0, 0);
-      root.add(tuftMesh);
+      var outlineMesh = new THREE.Mesh(outlineGeom, mats.outline);
+      outlineMesh.name = 'CatOutline';
+      outlineMesh.renderOrder = 1;
+      root.add(outlineMesh);
     }
 
-    root.userData.eyeGroups = eyeGroups;
+    // ---- 脸 ----
+    var face = buildFace(THREE, mats);
+    root.add(face.group);
+
+    // ---- 项圈 + 铃铛 ----
+    if (opts.collar !== false) {
+      var collarMesh = new THREE.Mesh(new THREE.TorusGeometry(0.094, 0.0105, 8, 24), mats.collar);
+      collarMesh.position.set(0, 0.176, 0.128);
+      collarMesh.rotation.x = 1.02;
+      collarMesh.scale.set(1, 1, 0.8);
+      root.add(collarMesh);
+      var bellMesh = new THREE.Mesh(new THREE.SphereGeometry(0.019, 12, 10), mats.bell);
+      bellMesh.position.set(0, 0.132, 0.214);
+      root.add(bellMesh);
+    }
+
+    // ---- 壳层绒毛（近景 LOD）----
+    var furShells = [];
+    if (layerCount > 0) {
+      var shellGeom = shared.shellGeom[key];
+      if (!shellGeom) {
+        shellGeom = buildShellGeometry(THREE, pal);
+        shared.shellGeom[key] = shellGeom;
+      }
+      var furLength = 0.016;
+      for (var layer = 0; layer < layerCount; layer += 1) {
+        var t = layer / Math.max(1, layerCount - 1);
+        var threshold = 0.12 + 0.80 * t;
+        var shellMat = deps.toon(0xffffff, { gradientMap: shared.ramp });
+        shellMat.vertexColors = true;
+        patchToon(shellMat, {
+          furTexture: shared.furTexture,
+          furScale: 4.6,
+          furThreshold: threshold,
+          layerOffset: furLength * ((layer + 1) / layerCount),
+          rimStrength: 0.16,
+          specStrength: 0.12
+        });
+        var shellMesh = new THREE.Mesh(shellGeom, shellMat);
+        shellMesh.name = 'CatFurShell' + (layer + 1);
+        shellMesh.renderOrder = 4 + layer;
+        shellMesh.visible = false;
+        root.add(shellMesh);
+        furShells.push(shellMesh);
+      }
+    }
+
+    root.userData.eyeGroups = face.eyeGroups;
+    root.userData.furShells = furShells;
     return root;
   }
 
   window.MUMU_CUTE_CAT = {
-    create: create,
-    arcGeometry: arcGeometry,
-    getPatchedMaterialCount: function () { return patchCount; }
+    create: create
   };
 })();
 
@@ -9460,7 +9911,8 @@ window.MUMU_ACTIVITY_DATA = {
       tint: tint,
       paleTint: settings.paleTint,
       collarTint: settings.collarTint,
-      tailSide: settings.tailSide
+      tailSide: settings.tailSide,
+      furLayers: IS_COARSE ? 4 : 8
     });
     cat.name = 'AnimeSleepingCat';
     // 1.18 restores the footprint the scaled-down Blender mesh used to have,
@@ -9489,6 +9941,7 @@ window.MUMU_ACTIVITY_DATA = {
       baseScale: cat.scale.clone(),
       phase,
       eyeGroups: cat.userData.eyeGroups || [],
+      furShells: cat.userData.furShells || [],
       furShellMeshes: []
     });
     return group;
@@ -9965,14 +10418,23 @@ window.MUMU_ACTIVITY_DATA = {
   const catWorldPosition = new THREE.Vector3();
   function updateCats(time) {
     const speedScale = REDUCED_MOTION ? 0.55 : 1;
+    const furDistance = IS_COARSE ? 2.4 : 2.8;
     sleepingCats.forEach((cat) => {
       const breath = 1 + Math.sin(time * 0.9 * speedScale + cat.phase) * 0.035;
       cat.group.scale.y = cat.baseScale.y * breath;
       cat.group.scale.x = cat.baseScale.x * (1 + (breath - 1) * 0.24);
-      // The procedural cat costs ~7.9k triangles and five materials, so it
-      // stays on screen at every distance. The old portrait LOD sprite and the
-      // per-distance fur-shell budget are gone with the shell fur.
       cat.group.visible = true;
+
+      // 壳层绒毛只在镜头凑近时开：远看根本看不见那几毫米的毛，却要付
+      // 8 层 alpha-test 的填充率，所以按距离硬切。
+      if (cat.furShells && cat.furShells.length) {
+        cat.group.getWorldPosition(catWorldPosition);
+        const near = camera.position.distanceTo(catWorldPosition) < furDistance;
+        for (let i = 0; i < cat.furShells.length; i += 1) {
+          cat.furShells[i].visible = near;
+        }
+      }
+
       // A slow, soft blink keeps the sleeping cat from feeling like a fixed
       // mask. The whole eye group squashes, so the lash and catchlights follow.
       const blinkCycle = (time + cat.phase * 2.7) % 6.9;
@@ -11807,6 +12269,23 @@ window.MUMU_ACTIVITY_DATA = {
     return stats;
   }
 
+  // 只数当前可见的三角面。绒毛壳层是近景 LOD（默认隐藏），不能算进常驻预算。
+  function countVisibleTriangles(root) {
+    let triangles = 0;
+    if (!root) return triangles;
+    root.traverse((object) => {
+      if (!object.isMesh || !object.geometry || !object.geometry.attributes.position) return;
+      let node = object;
+      while (node) {
+        if (!node.visible) return;
+        node = node.parent;
+      }
+      const geometry = object.geometry;
+      triangles += geometry.index ? geometry.index.count / 3 : geometry.attributes.position.count / 3;
+    });
+    return triangles;
+  }
+
   function objectIsVisible(object) {
     let current = object;
     while (current) {
@@ -12014,6 +12493,7 @@ window.MUMU_ACTIVITY_DATA = {
         return {
           index,
           triangles: stats.triangles,
+          visibleTriangles: countVisibleTriangles(cat.group),
           meshes: stats.meshes,
           vertices: stats.vertices,
           lines: stats.lines,
@@ -12059,7 +12539,9 @@ window.MUMU_ACTIVITY_DATA = {
         catTopology: {
           kind: 'procedural-anime',
           maxCatTriangles: cats.length ? Math.max(...cats.map((cat) => cat.triangles)) : 0,
-          budgetPerCat: 12000
+          maxCatVisibleTriangles: cats.length ? Math.max(...cats.map((cat) => cat.visibleTriangles)) : 0,
+          budgetPerCat: 24000,
+          furShellLayers: 8
         },
         interiorDetail: {
           visible: interiorDetailBatchedRoot.visible,
